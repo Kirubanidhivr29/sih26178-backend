@@ -1,149 +1,1051 @@
-/**
- * Hazard Watch API - Render/ESP32 compatible.
- * Existing payloads continue to work: all newer sensor fields are optional.
- */
+/*
+  SIH26178 — Multi-Hazard Backend Server
+  JSON-file storage only.
+  
+  No PostgreSQL is used.
+  Existing ESP32 / RIVERWATCH payloads remain compatible.
+
+  Hazards:
+  - Flood
+  - Landslide
+  - Air Pollution
+  - Water Pollution
+  - Forest Fire
+*/
+
 const express = require('express');
 const cors = require('cors');
-const { Pool } = require('pg');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
+const PORT = process.env.PORT || 3000;
+const DATA_FILE = path.join(__dirname, 'data.json');
+
 app.use(cors());
 app.use(express.json({ limit: '64kb' }));
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : undefined
-});
-
-const numberOrNull = (value) => {
-  if (value === undefined || value === null || value === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-};
-const boolOrNull = (value) => {
-  if (value === undefined || value === null || value === '') return null;
-  return value === true || value === 1 || value === '1' || String(value).toLowerCase() === 'true';
-};
-const firstDefined = (source, keys) => {
-  for (const key of keys) if (source[key] !== undefined) return source[key];
-  return undefined;
-};
-const envNumber = (name, fallback) => numberOrNull(process.env[name]) ?? fallback;
+// ============================================================
+// THRESHOLDS
+// ============================================================
 
 const thresholds = {
-  waterLevelCm: envNumber('FLOOD_WATER_LEVEL_CM', 80),
-  rainRaw: envNumber('FLOOD_RAIN_RAW', 1),
-  soilMoisture: envNumber('LANDSLIDE_SOIL_MOISTURE_RAW', 700),
-  tiltDeg: envNumber('LANDSLIDE_TILT_DEG', 25),
-  vibration: envNumber('LANDSLIDE_VIBRATION_RAW', 700),
-  airQuality: envNumber('AIR_QUALITY_RAW', 500),
-  turbidity: envNumber('TURBIDITY_RAW', 700),
-  smoke: envNumber('SMOKE_RAW', 500)
+  waterLevelCm: Number(process.env.FLOOD_WATER_LEVEL_CM) || 80,
+  rainRaw: Number(process.env.FLOOD_RAIN_RAW) || 1,
+
+  soilMoisture: Number(process.env.LANDSLIDE_SOIL_MOISTURE_RAW) || 700,
+  tiltDeg: Number(process.env.LANDSLIDE_TILT_DEG) || 25,
+  vibration: Number(process.env.LANDSLIDE_VIBRATION_RAW) || 700,
+
+  airQuality: Number(process.env.AIR_QUALITY_RAW) || 500,
+
+  turbidity: Number(process.env.TURBIDITY_RAW) || 700,
+
+  smoke: Number(process.env.SMOKE_RAW) || 500
 };
 
-function normaliseReading(body = {}) {
-  const reading = {
-    node_id: String(firstDefined(body, ['node_id', 'nodeId', 'device_id', 'deviceId']) ?? 'ESP32-01').slice(0, 80),
-    latitude: numberOrNull(firstDefined(body, ['latitude', 'lat'])),
-    longitude: numberOrNull(firstDefined(body, ['longitude', 'lng', 'lon'])),
-    water_level_cm: numberOrNull(firstDefined(body, ['water_level_cm', 'waterLevelCm', 'water_level'])),
-    rain_raw: numberOrNull(firstDefined(body, ['rain_raw', 'rainRaw', 'rain', 'rain_mm'])),
-    soil_moisture_raw: numberOrNull(firstDefined(body, ['soil_moisture_raw', 'soilMoistureRaw', 'soil_moisture'])),
-    fire_raw: numberOrNull(firstDefined(body, ['fire_raw', 'fireRaw', 'flame_raw'])),
-    flame_detected: boolOrNull(firstDefined(body, ['flame_detected', 'flameDetected', 'fire_detected', 'fireDetected'])),
-    smoke_raw: numberOrNull(firstDefined(body, ['smoke_raw', 'smokeRaw', 'smoke'])),
-    temperature_c: numberOrNull(firstDefined(body, ['temperature_c', 'temperatureC', 'temperature'])),
-    humidity_pct: numberOrNull(firstDefined(body, ['humidity_pct', 'humidityPct', 'humidity'])),
-    air_quality_raw: numberOrNull(firstDefined(body, ['air_quality_raw', 'airQualityRaw', 'air_quality', 'aqi'])),
-    turbidity_raw: numberOrNull(firstDefined(body, ['turbidity_raw', 'turbidityRaw', 'turbidity'])),
-    tilt_deg: numberOrNull(firstDefined(body, ['tilt_deg', 'tiltDeg', 'tilt'])),
-    vibration_raw: numberOrNull(firstDefined(body, ['vibration_raw', 'vibrationRaw', 'vibration'])),
-    landslide_risk: boolOrNull(firstDefined(body, ['landslide_risk', 'landslideRisk'])),
-    forest_fire_risk: boolOrNull(firstDefined(body, ['forest_fire_risk', 'forestFireRisk']))
-  };
-  reading.flood_alert = (reading.water_level_cm ?? -Infinity) >= thresholds.waterLevelCm ||
-    (reading.rain_raw ?? -Infinity) >= thresholds.rainRaw;
-  // Existing soil-moisture readings can support a cautious alert; tilt/vibration remain optional.
-  reading.landslide_alert = reading.landslide_risk === true ||
-    (reading.tilt_deg ?? -Infinity) >= thresholds.tiltDeg ||
-    (reading.vibration_raw ?? -Infinity) >= thresholds.vibration ||
-    (reading.soil_moisture_raw ?? -Infinity) >= thresholds.soilMoisture;
-  reading.air_pollution_alert = (reading.air_quality_raw ?? -Infinity) >= thresholds.airQuality;
-  reading.water_pollution_alert = (reading.turbidity_raw ?? -Infinity) >= thresholds.turbidity;
-  reading.forest_fire_alert = reading.forest_fire_risk === true || reading.flame_detected === true ||
-    (reading.fire_raw ?? -Infinity) >= 1 || (reading.smoke_raw ?? -Infinity) >= thresholds.smoke;
-  // Legacy flags retained for existing clients.
-  reading.fire_alert = reading.forest_fire_alert;
-  reading.pollution_alert = reading.air_pollution_alert || reading.water_pollution_alert;
-  return reading;
-}
+// ============================================================
+// JSON FILE DATA STORE
+// ============================================================
 
-async function ensureSchema() {
-  await pool.query(`CREATE TABLE IF NOT EXISTS sensor_readings (
-    id BIGSERIAL PRIMARY KEY, node_id TEXT NOT NULL, timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    latitude DOUBLE PRECISION, longitude DOUBLE PRECISION, water_level_cm DOUBLE PRECISION, rain_raw DOUBLE PRECISION,
-    soil_moisture_raw DOUBLE PRECISION, fire_raw DOUBLE PRECISION, flame_detected BOOLEAN, smoke_raw DOUBLE PRECISION,
-    temperature_c DOUBLE PRECISION, humidity_pct DOUBLE PRECISION, air_quality_raw DOUBLE PRECISION,
-    turbidity_raw DOUBLE PRECISION, tilt_deg DOUBLE PRECISION, vibration_raw DOUBLE PRECISION,
-    landslide_risk BOOLEAN, forest_fire_risk BOOLEAN, flood_alert BOOLEAN NOT NULL DEFAULT FALSE,
-    landslide_alert BOOLEAN NOT NULL DEFAULT FALSE, air_pollution_alert BOOLEAN NOT NULL DEFAULT FALSE,
-    water_pollution_alert BOOLEAN NOT NULL DEFAULT FALSE, forest_fire_alert BOOLEAN NOT NULL DEFAULT FALSE,
-    fire_alert BOOLEAN NOT NULL DEFAULT FALSE, pollution_alert BOOLEAN NOT NULL DEFAULT FALSE
-  )`);
-  // Harmless on a fresh database; upgrades a previous sensor_readings table in place.
-  const upgrades = [
-    'rain_raw DOUBLE PRECISION', 'temperature_c DOUBLE PRECISION', 'humidity_pct DOUBLE PRECISION',
-    'turbidity_raw DOUBLE PRECISION', 'tilt_deg DOUBLE PRECISION', 'vibration_raw DOUBLE PRECISION',
-    'landslide_risk BOOLEAN', 'forest_fire_risk BOOLEAN', 'landslide_alert BOOLEAN NOT NULL DEFAULT FALSE',
-    'air_pollution_alert BOOLEAN NOT NULL DEFAULT FALSE', 'water_pollution_alert BOOLEAN NOT NULL DEFAULT FALSE',
-    'forest_fire_alert BOOLEAN NOT NULL DEFAULT FALSE'
-  ];
-  for (const definition of upgrades) {
-    await pool.query(`ALTER TABLE sensor_readings ADD COLUMN IF NOT EXISTS ${definition}`);
+function loadData() {
+  if (!fs.existsSync(DATA_FILE)) {
+    return {
+      readings: [],
+      nodes: {}
+    };
   }
-  await pool.query('CREATE INDEX IF NOT EXISTS sensor_readings_node_time_idx ON sensor_readings (node_id, timestamp DESC)');
-}
 
-const columns = ['node_id','latitude','longitude','water_level_cm','rain_raw','soil_moisture_raw','fire_raw','flame_detected','smoke_raw','temperature_c','humidity_pct','air_quality_raw','turbidity_raw','tilt_deg','vibration_raw','landslide_risk','forest_fire_risk','flood_alert','landslide_alert','air_pollution_alert','water_pollution_alert','forest_fire_alert','fire_alert','pollution_alert'];
-
-async function receiveReading(req, res, next) {
   try {
-    const reading = normaliseReading(req.body);
-    const values = columns.map((column) => reading[column]);
-    const placeholders = columns.map((_, index) => `$${index + 1}`).join(', ');
-    const result = await pool.query(`INSERT INTO sensor_readings (${columns.join(', ')}) VALUES (${placeholders}) RETURNING *`, values);
-    res.status(201).json({ ok: true, reading: result.rows[0] });
-  } catch (error) { next(error); }
-}
-
-// All aliases accept the same ESP32 JSON payload so a firmware update is not required.
-app.post(['/api/sensor-data', '/api/readings', '/api/data'], receiveReading);
-
-app.get('/api/nodes/latest', async (_req, res, next) => {
-  try {
-    const result = await pool.query(`SELECT DISTINCT ON (node_id) * FROM sensor_readings ORDER BY node_id, timestamp DESC`);
-    res.json(result.rows);
-  } catch (error) { next(error); }
-});
-
-app.get('/api/nodes/:nodeId/history', async (req, res, next) => {
-  try {
-    const hours = Math.min(Math.max(Number(req.query.hours) || 6, 1), 168);
-    const result = await pool.query(
-      `SELECT * FROM sensor_readings WHERE node_id = $1 AND timestamp >= NOW() - ($2 * INTERVAL '1 hour') ORDER BY timestamp ASC`,
-      [req.params.nodeId, hours]
+    return JSON.parse(
+      fs.readFileSync(DATA_FILE, 'utf8')
     );
-    res.json(result.rows);
-  } catch (error) { next(error); }
-});
+  } catch (err) {
+    console.error(
+      'Failed to parse data.json, starting fresh:',
+      err
+    );
 
-app.get('/health', (_req, res) => res.json({ ok: true }));
-app.use((error, _req, res, _next) => {
-  console.error(error);
-  res.status(500).json({ ok: false, error: 'Server error' });
-});
+    return {
+      readings: [],
+      nodes: {}
+    };
+  }
+}
 
-ensureSchema().then(() => {
-  const port = process.env.PORT || 3000;
-  app.listen(port, () => console.log(`Hazard Watch API listening on ${port}`));
-}).catch((error) => { console.error('Database setup failed:', error); process.exit(1); });
+function saveData(data) {
+  try {
+    fs.writeFileSync(
+      DATA_FILE,
+      JSON.stringify(data, null, 2)
+    );
+  } catch (err) {
+    console.error(
+      'Failed to save data.json:',
+      err
+    );
+  }
+}
+
+let db = loadData();
+
+// ============================================================
+// HELPERS
+// ============================================================
+
+function numberOrNull(value) {
+  if (
+    value === undefined ||
+    value === null ||
+    value === ''
+  ) {
+    return null;
+  }
+
+  const n = Number(value);
+
+  return Number.isFinite(n) ? n : null;
+}
+
+function boolOrNull(value) {
+  if (
+    value === undefined ||
+    value === null ||
+    value === ''
+  ) {
+    return null;
+  }
+
+  if (typeof value === 'boolean') {
+    return value;
+  }
+
+  return (
+    value === 1 ||
+    value === '1' ||
+    String(value).toLowerCase() === 'true'
+  );
+}
+
+function firstDefined(source, keys) {
+  for (const key of keys) {
+    if (source[key] !== undefined) {
+      return source[key];
+    }
+  }
+
+  return undefined;
+}
+
+// ============================================================
+// NORMALISE SENSOR PAYLOAD
+// Supports old AND new ESP32 payload formats
+// ============================================================
+
+function normaliseReading(body = {}) {
+
+  const flood = body.flood || {};
+  const fire = body.fire || {};
+  const pollution = body.pollution || {};
+  const landslide = body.landslide || {};
+
+  // ----------------------------------------------------------
+  // BASIC
+  // ----------------------------------------------------------
+
+  const node_id = String(
+    firstDefined(body, [
+      'node_id',
+      'nodeId',
+      'device_id',
+      'deviceId'
+    ]) ?? 'ESP32-01'
+  ).slice(0, 80);
+
+  const timestamp =
+    firstDefined(body, [
+      'timestamp',
+      'time'
+    ]) ??
+    new Date().toISOString();
+
+  const latitude = numberOrNull(
+    firstDefined(body, [
+      'latitude',
+      'lat'
+    ])
+  );
+
+  const longitude = numberOrNull(
+    firstDefined(body, [
+      'longitude',
+      'lng',
+      'lon'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // FLOOD
+  // ----------------------------------------------------------
+
+  const water_level_cm = numberOrNull(
+    firstDefined(body, [
+      'water_level_cm',
+      'waterLevelCm',
+      'water_level'
+    ]) ??
+    firstDefined(flood, [
+      'water_level_cm',
+      'waterLevelCm',
+      'water_level'
+    ])
+  );
+
+  const rain_raw = numberOrNull(
+    firstDefined(body, [
+      'rain_raw',
+      'rainRaw',
+      'rain',
+      'rain_mm'
+    ]) ??
+    firstDefined(flood, [
+      'rain_raw',
+      'rainRaw',
+      'rain',
+      'rain_mm'
+    ])
+  );
+
+  const soil_moisture_raw = numberOrNull(
+    firstDefined(body, [
+      'soil_moisture_raw',
+      'soilMoistureRaw',
+      'soil_moisture'
+    ]) ??
+    firstDefined(flood, [
+      'soil_moisture_raw',
+      'soilMoistureRaw',
+      'soil_moisture'
+    ])
+  );
+
+  const water_temp_c = numberOrNull(
+    firstDefined(body, [
+      'water_temp_c',
+      'waterTempC'
+    ]) ??
+    firstDefined(flood, [
+      'water_temp_c',
+      'waterTempC'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // LANDSLIDE
+  // ----------------------------------------------------------
+
+  const tilt_deg = numberOrNull(
+    firstDefined(body, [
+      'tilt_deg',
+      'tiltDeg',
+      'tilt'
+    ]) ??
+    firstDefined(landslide, [
+      'tilt_deg',
+      'tiltDeg',
+      'tilt'
+    ])
+  );
+
+  const vibration_raw = numberOrNull(
+    firstDefined(body, [
+      'vibration_raw',
+      'vibrationRaw',
+      'vibration'
+    ]) ??
+    firstDefined(landslide, [
+      'vibration_raw',
+      'vibrationRaw',
+      'vibration'
+    ])
+  );
+
+  const landslide_risk = boolOrNull(
+    firstDefined(body, [
+      'landslide_risk',
+      'landslideRisk'
+    ]) ??
+    firstDefined(landslide, [
+      'landslide_risk',
+      'landslideRisk',
+      'risk'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // FOREST FIRE
+  // ----------------------------------------------------------
+
+  const fire_raw = numberOrNull(
+    firstDefined(body, [
+      'fire_raw',
+      'fireRaw',
+      'flame_raw'
+    ]) ??
+    firstDefined(fire, [
+      'fire_raw',
+      'fireRaw',
+      'flame_raw'
+    ])
+  );
+
+  const flame_detected = boolOrNull(
+    firstDefined(body, [
+      'flame_detected',
+      'flameDetected',
+      'fire_detected',
+      'fireDetected'
+    ]) ??
+    firstDefined(fire, [
+      'flame_detected',
+      'flameDetected',
+      'fire_detected',
+      'fireDetected'
+    ])
+  );
+
+  const smoke_raw = numberOrNull(
+    firstDefined(body, [
+      'smoke_raw',
+      'smokeRaw',
+      'smoke'
+    ]) ??
+    firstDefined(fire, [
+      'smoke_raw',
+      'smokeRaw',
+      'smoke'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // TEMPERATURE / HUMIDITY
+  // ----------------------------------------------------------
+
+  const temperature_c = numberOrNull(
+    firstDefined(body, [
+      'temperature_c',
+      'temperatureC',
+      'temperature'
+    ]) ??
+    firstDefined(fire, [
+      'temperature_c',
+      'temperatureC',
+      'temperature'
+    ])
+  );
+
+  const humidity_pct = numberOrNull(
+    firstDefined(body, [
+      'humidity_pct',
+      'humidityPct',
+      'humidity'
+    ]) ??
+    firstDefined(fire, [
+      'humidity_pct',
+      'humidityPct',
+      'humidity'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // AIR POLLUTION
+  // ----------------------------------------------------------
+
+  const air_quality_raw = numberOrNull(
+    firstDefined(body, [
+      'air_quality_raw',
+      'airQualityRaw',
+      'air_quality',
+      'aqi'
+    ]) ??
+    firstDefined(pollution, [
+      'air_quality_raw',
+      'airQualityRaw',
+      'air_quality',
+      'aqi'
+    ])
+  );
+
+  // ----------------------------------------------------------
+  // WATER POLLUTION / TURBIDITY
+  // ----------------------------------------------------------
+
+  const turbidity_raw = numberOrNull(
+    firstDefined(body, [
+      'turbidity_raw',
+      'turbidityRaw',
+      'turbidity'
+    ]) ??
+    firstDefined(pollution, [
+      'turbidity_raw',
+      'turbidityRaw',
+      'turbidity'
+    ])
+  );
+
+  // ==========================================================
+  // ALERT LOGIC
+  // ==========================================================
+
+  // FLOOD
+  const flood_alert =
+    (
+      water_level_cm !== null &&
+      water_level_cm >= thresholds.waterLevelCm
+    ) ||
+    (
+      rain_raw !== null &&
+      rain_raw >= thresholds.rainRaw
+    ) ||
+    flood.alert === true;
+
+  // LANDSLIDE
+  const landslide_alert =
+    landslide_risk === true ||
+    (
+      tilt_deg !== null &&
+      tilt_deg >= thresholds.tiltDeg
+    ) ||
+    (
+      vibration_raw !== null &&
+      vibration_raw >= thresholds.vibration
+    ) ||
+    (
+      soil_moisture_raw !== null &&
+      soil_moisture_raw >= thresholds.soilMoisture
+    ) ||
+    landslide.alert === true;
+
+  // AIR POLLUTION
+  const air_pollution_alert =
+    (
+      air_quality_raw !== null &&
+      air_quality_raw >= thresholds.airQuality
+    );
+
+  // WATER POLLUTION
+  const water_pollution_alert =
+    (
+      turbidity_raw !== null &&
+      turbidity_raw >= thresholds.turbidity
+    );
+
+  // FOREST FIRE
+  const forest_fire_alert =
+    flame_detected === true ||
+    (
+      fire_raw !== null &&
+      fire_raw >= 1
+    ) ||
+    (
+      smoke_raw !== null &&
+      smoke_raw >= thresholds.smoke
+    ) ||
+    fire.alert === true;
+
+  // OLD FLAGS
+  const fire_alert = forest_fire_alert;
+
+  const pollution_alert =
+    air_pollution_alert ||
+    water_pollution_alert;
+
+  // ==========================================================
+  // FINAL READING
+  // ==========================================================
+
+  return {
+
+    node_id,
+
+    timestamp,
+
+    received_at:
+      new Date().toISOString(),
+
+    latitude,
+
+    longitude,
+
+    // FLOOD
+    water_level_cm,
+    rain_raw,
+    soil_moisture_raw,
+    water_temp_c,
+    flood_alert,
+
+    // LANDSLIDE
+    tilt_deg,
+    vibration_raw,
+    landslide_risk,
+    landslide_alert,
+
+    // FOREST FIRE
+    fire_raw,
+    flame_detected,
+    smoke_raw,
+    forest_fire_alert,
+
+    // ENVIRONMENT
+    temperature_c,
+    humidity_pct,
+
+    // AIR POLLUTION
+    air_quality_raw,
+    air_pollution_alert,
+
+    // WATER POLLUTION
+    turbidity_raw,
+    water_pollution_alert,
+
+    // LEGACY
+    fire_alert,
+    pollution_alert
+  };
+}
+
+// ============================================================
+// POST SENSOR DATA
+// ============================================================
+
+app.post(
+  [
+    '/api/sensor-data',
+    '/api/readings',
+    '/api/data'
+  ],
+  (req, res) => {
+
+    try {
+
+      const reading =
+        normaliseReading(req.body);
+
+      db.readings.push(reading);
+
+      // Keep last 20,000 readings
+      if (db.readings.length > 20000) {
+
+        db.readings =
+          db.readings.slice(-20000);
+      }
+
+      // Register/update node
+      db.nodes[reading.node_id] = {
+
+        node_id:
+          reading.node_id,
+
+        latitude:
+          reading.latitude,
+
+        longitude:
+          reading.longitude,
+
+        last_seen:
+          reading.received_at
+      };
+
+      saveData(db);
+
+      console.log(
+        `Sensor data received from ${reading.node_id}`
+      );
+
+      res.status(201).json({
+
+        status: 'ok',
+
+        received: true
+
+      });
+
+    } catch (err) {
+
+      console.error(
+        'Error saving sensor data:',
+        err
+      );
+
+      res.status(500).json({
+
+        error:
+          'internal server error'
+
+      });
+    }
+  }
+);
+
+// ============================================================
+// LATEST READING PER NODE
+// ============================================================
+
+app.get(
+  '/api/nodes/latest',
+  (req, res) => {
+
+    const latestByNode = {};
+
+    for (const reading of db.readings) {
+
+      if (
+        !latestByNode[reading.node_id] ||
+        new Date(reading.timestamp) >
+        new Date(
+          latestByNode[reading.node_id].timestamp
+        )
+      ) {
+
+        latestByNode[reading.node_id] =
+          reading;
+      }
+    }
+
+    res.json(
+      Object.values(latestByNode)
+    );
+  }
+);
+
+// ============================================================
+// NODE HISTORY
+// ============================================================
+
+app.get(
+  '/api/nodes/:nodeId/history',
+  (req, res) => {
+
+    const { nodeId } =
+      req.params;
+
+    const hours = Math.min(
+      Math.max(
+        Number(req.query.hours) || 6,
+        1
+      ),
+      168
+    );
+
+    const cutoff =
+      Date.now() -
+      hours *
+      60 *
+      60 *
+      1000;
+
+    const rows =
+      db.readings
+
+        .filter(reading => {
+
+          return (
+            reading.node_id === nodeId &&
+            new Date(
+              reading.timestamp
+            ).getTime() >= cutoff
+          );
+
+        })
+
+        .sort((a, b) => {
+
+          return (
+            new Date(a.timestamp) -
+            new Date(b.timestamp)
+          );
+
+        })
+
+        .map(reading => ({
+
+          timestamp:
+            reading.timestamp,
+
+          // FLOOD
+          water_level_cm:
+            reading.water_level_cm,
+
+          rain_raw:
+            reading.rain_raw,
+
+          soil_moisture_raw:
+            reading.soil_moisture_raw,
+
+          water_temp_c:
+            reading.water_temp_c,
+
+          flood_alert:
+            reading.flood_alert,
+
+          // LANDSLIDE
+          tilt_deg:
+            reading.tilt_deg,
+
+          vibration_raw:
+            reading.vibration_raw,
+
+          landslide_alert:
+            reading.landslide_alert,
+
+          // FIRE
+          fire_raw:
+            reading.fire_raw,
+
+          flame_detected:
+            reading.flame_detected,
+
+          smoke_raw:
+            reading.smoke_raw,
+
+          forest_fire_alert:
+            reading.forest_fire_alert,
+
+          fire_alert:
+            reading.fire_alert,
+
+          // ENVIRONMENT
+          temperature_c:
+            reading.temperature_c,
+
+          humidity_pct:
+            reading.humidity_pct,
+
+          // AIR
+          air_quality_raw:
+            reading.air_quality_raw,
+
+          air_pollution_alert:
+            reading.air_pollution_alert,
+
+          // WATER
+          turbidity_raw:
+            reading.turbidity_raw,
+
+          water_pollution_alert:
+            reading.water_pollution_alert,
+
+          // LEGACY
+          pollution_alert:
+            reading.pollution_alert
+
+        }));
+
+    res.json(rows);
+  }
+);
+
+// ============================================================
+// ALL NODES
+// ============================================================
+
+app.get(
+  '/api/nodes',
+  (req, res) => {
+
+    res.json(
+      Object.values(db.nodes)
+    );
+
+  }
+);
+
+// ============================================================
+// ACTIVE ALERTS
+// ============================================================
+
+app.get(
+  '/api/alerts/active',
+  (req, res) => {
+
+    const latestByNode = {};
+
+    for (const reading of db.readings) {
+
+      if (
+        !latestByNode[reading.node_id] ||
+        new Date(reading.timestamp) >
+        new Date(
+          latestByNode[reading.node_id].timestamp
+        )
+      ) {
+
+        latestByNode[reading.node_id] =
+          reading;
+      }
+    }
+
+    const alerts =
+      Object.values(latestByNode)
+        .filter(reading =>
+
+          reading.flood_alert ||
+
+          reading.landslide_alert ||
+
+          reading.air_pollution_alert ||
+
+          reading.water_pollution_alert ||
+
+          reading.forest_fire_alert
+
+        );
+
+    res.json(alerts);
+  }
+);
+
+// ============================================================
+// CATEGORISED ALERTS
+// ============================================================
+
+app.get(
+  '/api/alerts/categorized',
+  (req, res) => {
+
+    const latestByNode = {};
+
+    for (const reading of db.readings) {
+
+      if (
+        !latestByNode[reading.node_id] ||
+        new Date(reading.timestamp) >
+        new Date(
+          latestByNode[reading.node_id].timestamp
+        )
+      ) {
+
+        latestByNode[reading.node_id] =
+          reading;
+      }
+    }
+
+    const readings =
+      Object.values(latestByNode);
+
+    res.json({
+
+      flood:
+        readings.filter(
+          r => r.flood_alert
+        ),
+
+      landslide:
+        readings.filter(
+          r => r.landslide_alert
+        ),
+
+      air_pollution:
+        readings.filter(
+          r => r.air_pollution_alert
+        ),
+
+      water_pollution:
+        readings.filter(
+          r => r.water_pollution_alert
+        ),
+
+      forest_fire:
+        readings.filter(
+          r => r.forest_fire_alert
+        )
+
+    });
+  }
+);
+
+// ============================================================
+// ALERT SUMMARY
+// ============================================================
+
+app.get(
+  '/api/alerts/summary',
+  (req, res) => {
+
+    const latestByNode = {};
+
+    for (const reading of db.readings) {
+
+      if (
+        !latestByNode[reading.node_id] ||
+        new Date(reading.timestamp) >
+        new Date(
+          latestByNode[reading.node_id].timestamp
+        )
+      ) {
+
+        latestByNode[reading.node_id] =
+          reading;
+      }
+    }
+
+    const readings =
+      Object.values(latestByNode);
+
+    res.json({
+
+      flood:
+        readings.filter(
+          r => r.flood_alert
+        ).length,
+
+      landslide:
+        readings.filter(
+          r => r.landslide_alert
+        ).length,
+
+      air_pollution:
+        readings.filter(
+          r => r.air_pollution_alert
+        ).length,
+
+      water_pollution:
+        readings.filter(
+          r => r.water_pollution_alert
+        ).length,
+
+      forest_fire:
+        readings.filter(
+          r => r.forest_fire_alert
+        ).length,
+
+      total_active:
+        readings.filter(r =>
+          r.flood_alert ||
+          r.landslide_alert ||
+          r.air_pollution_alert ||
+          r.water_pollution_alert ||
+          r.forest_fire_alert
+        ).length
+
+    });
+  }
+);
+
+// ============================================================
+// THRESHOLDS
+// ============================================================
+
+app.get(
+  '/api/thresholds',
+  (req, res) => {
+
+    res.json(thresholds);
+
+  }
+);
+
+// ============================================================
+// HEALTH
+// ============================================================
+
+app.get(
+  '/health',
+  (req, res) => {
+
+    res.json({
+
+      status: 'ok',
+
+      time:
+        new Date().toISOString(),
+
+      storage:
+        'JSON file',
+
+      database:
+        'none'
+
+    });
+
+  }
+);
+
+// ============================================================
+// ROOT
+// ============================================================
+
+app.get(
+  '/',
+  (req, res) => {
+
+    res.json({
+
+      name:
+        'Hazard Watch API',
+
+      status:
+        'online',
+
+      version:
+        '2.0',
+
+      storage:
+        'data.json',
+
+      hazards: [
+        'flood',
+        'landslide',
+        'air_pollution',
+        'water_pollution',
+        'forest_fire'
+      ]
+
+    });
+
+  }
+);
+
+// ============================================================
+// ERROR HANDLER
+// ============================================================
+
+app.use(
+  (error, req, res, next) => {
+
+    console.error(error);
+
+    res.status(500).json({
+
+      ok: false,
+
+      error:
+        'Server error'
+
+    });
+
+  }
+);
+
+// ============================================================
+// START SERVER
+// ============================================================
+
+app.listen(
+  PORT,
+  () => {
+
+    console.log(
+      `Hazard Watch API running on port ${PORT}`
+    );
+
+    console.log(
+      'Storage: data.json'
+    );
+
+    console.log(
+      'PostgreSQL: NOT USED'
+    );
+
+  }
+);
