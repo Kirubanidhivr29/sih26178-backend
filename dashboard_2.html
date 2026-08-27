@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hazard Watch — Multi-Hazard Environmental Monitoring</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-deep: #0B1220;
+    --bg-panel: #121B2E;
+    --bg-panel-raised: #182338;
+    --border: #24304A;
+    --text-primary: #E8ECF4;
+    --text-secondary: #8A94AB;
+    --safe: #2DD4BF;
+    --watch: #FBBF24;
+    --warning: #FB923C;
+    --critical: #EF4444;
+    --font-display: 'Space Grotesk', sans-serif;
+    --font-body: 'Inter', sans-serif;
+    --font-mono: 'IBM Plex Mono', monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg-deep);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    min-height: 100vh;
+  }
+
+  /* ---------- Top bar ---------- */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 28px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand h1 {
+    font-family: var(--font-display);
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .pulse-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--safe);
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.7);
+    animation: pulse 2s infinite;
+  }
+
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.55); }
+    70%  { box-shadow: 0 0 0 10px rgba(45, 212, 191, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0); }
+  }
+
+  .status-summary {
+    display: flex;
+    gap: 22px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .status-summary strong {
+    color: var(--text-primary);
+    font-size: 15px;
+  }
+
+  /* ---------- Layout ---------- */
+  main {
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 1px;
+    background: var(--border);
+  }
+
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+  }
+
+  .sidebar {
+    background: var(--bg-deep);
+    padding: 20px;
+    max-height: calc(100vh - 65px);
+    overflow-y: auto;
+  }
+
+  .sidebar h2 {
+    font-family: var(--font-display);
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+    margin-bottom: 14px;
+  }
+
+  .node-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+
+  .node-card:hover { border-color: var(--text-secondary); }
+  .node-card.selected { border-color: var(--safe); }
+
+  .node-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+  }
+
+  .node-id {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .risk-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 20px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .risk-normal   { background: rgba(45, 212, 191, 0.15); color: var(--safe); }
+  .risk-watch    { background: rgba(251, 191, 36, 0.15); color: var(--watch); }
+  .risk-critical { background: rgba(239, 68, 68, 0.15); color: var(--critical); }
+
+  .hazard-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-secondary);
+    padding: 3px 0;
+    font-family: var(--font-mono);
+  }
+
+  .hazard-row span:last-child { color: var(--text-primary); }
+
+  /* ---------- Main panel ---------- */
+  .content {
+    background: var(--bg-deep);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  #map {
+    height: 380px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+  }
+
+  .panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+  }
+
+  .panel h2 {
+    font-family: var(--font-display);
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+    margin-bottom: 14px;
+  }
+
+  .chart-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .chart-tab {
+    background: var(--bg-panel-raised);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 12px;
+    padding: 6px 14px;
+    border-radius: 20px;
+    cursor: pointer;
+  }
+
+  .chart-tab.active {
+    color: var(--bg-deep);
+    background: var(--safe);
+    border-color: var(--safe);
+  }
+
+  canvas { max-height: 260px; }
+
+  .empty-state {
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 13px;
+    padding: 40px 0;
+    font-family: var(--font-mono);
+  }
+
+  .alert-log-item {
+    display: flex;
+    justify-content: space-between;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+
+  .alert-log-item:last-child { border-bottom: none; }
+
+  .alert-log-item .hazard-label {
+    font-family: var(--font-mono);
+    color: var(--critical);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="pulse-dot" id="systemPulse"></span>
+    <h1>Hazard Watch</h1>
+  </div>
+  <div class="status-summary">
+    <span>Nodes online: <strong id="nodeCount">—</strong></span>
+    <span>Active alerts: <strong id="alertCount">—</strong></span>
+  </div>
+</header>
+
+<main>
+  <aside class="sidebar">
+    <h2>Sensor Nodes</h2>
+    <div id="nodeList">
+      <div class="empty-state">Waiting for node data…</div>
+    </div>
+  </aside>
+
+  <section class="content">
+    <div id="map"></div>
+
+    <div class="panel">
+      <h2>Alert Log</h2>
+      <div id="alertLog">
+        <div class="empty-state">No active alerts</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 id="chartTitle">Trend — select a node</h2>
+      <div class="chart-tabs">
+        <button class="chart-tab active" data-hazard="flood">Flood</button>
+        <button class="chart-tab" data-hazard="fire">Fire</button>
+        <button class="chart-tab" data-hazard="pollution">Pollution</button>
+      </div>
+      <canvas id="trendChart"></canvas>
+    </div>
+  </section>
+</main>
+
+<script>
+  // Points at your live Render deployment
+  const API_BASE = 'https://sih26178-backend.onrender.com';
+
+  let map, markersLayer, trendChart, selectedNode = null, currentHazard = 'flood';
+
+  function initMap() {
+    map = L.map('map', { zoomControl: true }).setView([9.9252, 78.1198], 7); // Madurai area default
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      className: 'map-tiles'
+    }).addTo(map);
+    markersLayer = L.layerGroup().addTo(map);
+  }
+
+  function riskLevel(row) {
+    if (row.flood_alert || row.fire_alert || row.pollution_alert) return 'critical';
+    return 'normal';
+  }
+
+  function riskColor(level) {
+    return level === 'critical' ? '#EF4444' : level === 'watch' ? '#FBBF24' : '#2DD4BF';
+  }
+
+  async function refreshNodes() {
+    try {
+      const res = await fetch(`${API_BASE}/api/nodes/latest`);
+      const rows = await res.json();
+
+      document.getElementById('nodeCount').textContent = rows.length;
+      const alertCount = rows.filter(r => r.flood_alert || r.fire_alert || r.pollution_alert).length;
+      document.getElementById('alertCount').textContent = alertCount;
+      document.getElementById('systemPulse').style.background = alertCount > 0 ? '#EF4444' : '#2DD4BF';
+
+      renderNodeList(rows);
+      renderMap(rows);
+      renderAlertLog(rows);
+
+      if (!selectedNode && rows.length > 0) {
+        selectedNode = rows[0].node_id;
+        refreshChart();
+      }
+    } catch (err) {
+      console.error('Failed to fetch nodes:', err);
+    }
+  }
+
+  function renderNodeList(rows) {
+    const container = document.getElementById('nodeList');
+    if (rows.length === 0) {
+      container.innerHTML = '<div class="empty-state">Waiting for node data…</div>';
+      return;
+    }
+
+    container.innerHTML = rows.map(row => {
+      const level = riskLevel(row);
+      const badgeClass = level === 'critical' ? 'risk-critical' : 'risk-normal';
+      const isSelected = row.node_id === selectedNode ? 'selected' : '';
+
+      return `
+        <div class="node-card ${isSelected}" onclick="selectNode('${row.node_id}')">
+          <div class="node-card-top">
+            <span class="node-id">${row.node_id}</span>
+            <span class="risk-badge ${badgeClass}">${level}</span>
+          </div>
+          <div class="hazard-row"><span>Water level</span><span>${row.water_level_cm ?? '—'} cm</span></div>
+          <div class="hazard-row"><span>Water temp</span><span>${row.water_temp_c ?? '—'} °C</span></div>
+          <div class="hazard-row"><span>Soil moisture</span><span>${row.soil_moisture_raw ?? '—'}</span></div>
+          <div class="hazard-row"><span>Smoke</span><span>${row.smoke_raw ?? '—'}</span></div>
+          <div class="hazard-row"><span>Air quality</span><span>${row.air_quality_raw ?? '—'}</span></div>
+          <div class="hazard-row"><span>Turbidity</span><span>${row.turbidity_raw ?? '—'}</span></div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderMap(rows) {
+    markersLayer.clearLayers();
+    rows.forEach(row => {
+      if (!row.latitude || !row.longitude) return;
+      const level = riskLevel(row);
+      const marker = L.circleMarker([row.latitude, row.longitude], {
+        radius: 9,
+        color: riskColor(level),
+        fillColor: riskColor(level),
+        fillOpacity: 0.6,
+        weight: 2
+      }).bindPopup(`<b>${row.node_id}</b><br>Status: ${level}`);
+      marker.addTo(markersLayer);
+    });
+  }
+
+  function renderAlertLog(rows) {
+    const alerts = rows.filter(r => r.flood_alert || r.fire_alert || r.pollution_alert);
+    const container = document.getElementById('alertLog');
+
+    if (alerts.length === 0) {
+      container.innerHTML = '<div class="empty-state">No active alerts</div>';
+      return;
+    }
+
+    container.innerHTML = alerts.map(row => {
+      const hazards = [];
+      if (row.flood_alert) hazards.push('FLOOD');
+      if (row.fire_alert) hazards.push('FIRE');
+      if (row.pollution_alert) hazards.push('POLLUTION');
+
+      return `
+        <div class="alert-log-item">
+          <span>${row.node_id}</span>
+          <span class="hazard-label">${hazards.join(', ')}</span>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function selectNode(nodeId) {
+    selectedNode = nodeId;
+    refreshChart();
+    refreshNodes();
+  }
+
+  async function refreshChart() {
+    if (!selectedNode) return;
+    document.getElementById('chartTitle').textContent = `Trend — ${selectedNode}`;
+
+    try {
+      const res = await fetch(`${API_BASE}/api/nodes/${selectedNode}/history?hours=6`);
+      const rows = await res.json();
+
+      const labels = rows.map(r => new Date(r.timestamp).toLocaleTimeString());
+      const fieldMap = {
+        flood: { key: 'water_level_cm', label: 'Water level (cm)', color: '#2DD4BF' },
+        fire: { key: 'smoke_raw', label: 'Smoke level', color: '#FB923C' },
+        pollution: { key: 'air_quality_raw', label: 'Air quality index', color: '#8A94AB' }
+      };
+      const field = fieldMap[currentHazard];
+      const data = rows.map(r => r[field.key]);
+
+      if (trendChart) trendChart.destroy();
+      const ctx = document.getElementById('trendChart').getContext('2d');
+      trendChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [{
+            label: field.label,
+            data,
+            borderColor: field.color,
+            backgroundColor: field.color + '22',
+            fill: true,
+            tension: 0.3,
+            pointRadius: 2
+          }]
+        },
+        options: {
+          responsive: true,
+          plugins: { legend: { labels: { color: '#8A94AB' } } },
+          scales: {
+            x: { ticks: { color: '#8A94AB' }, grid: { color: '#24304A' } },
+            y: { ticks: { color: '#8A94AB' }, grid: { color: '#24304A' } }
+          }
+        }
+      });
+    } catch (err) {
+      console.error('Failed to fetch chart data:', err);
+    }
+  }
+
+  document.querySelectorAll('.chart-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.chart-tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      currentHazard = tab.dataset.hazard;
+      refreshChart();
+    });
+  });
+
+  initMap();
+  refreshNodes();
+  refreshChart();
+  setInterval(refreshNodes, 5000); // poll every 5s to feel "live"
+</script>
+
+</body>
+</html>
