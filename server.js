@@ -69,6 +69,8 @@ app.post('/api/sensor-data', (req, res) => {
       longitude: longitude || null,
       water_level_cm: flood?.water_level_cm ?? null,
       rain_raw: flood?.rain_raw ?? null,
+      soil_moisture_raw: flood?.soil_moisture_raw ?? null,
+      water_temp_c: flood?.water_temp_c ?? null,
       flood_alert: !!flood?.alert,
       flame_detected: !!fire?.flame_detected,
       smoke_raw: fire?.smoke_raw ?? null,
@@ -76,7 +78,7 @@ app.post('/api/sensor-data', (req, res) => {
       humidity_pct: fire?.humidity_pct ?? null,
       fire_alert: !!fire?.alert,
       air_quality_raw: pollution?.air_quality_raw ?? null,
-      dust_raw: pollution?.dust_raw ?? null,
+      turbidity_raw: pollution?.turbidity_raw ?? null,
       pollution_alert: !!pollution?.alert
     };
 
@@ -126,8 +128,11 @@ app.get('/api/nodes/:nodeId/history', (req, res) => {
     .map(r => ({
       timestamp: r.timestamp,
       water_level_cm: r.water_level_cm,
+      soil_moisture_raw: r.soil_moisture_raw,
+      water_temp_c: r.water_temp_c,
       smoke_raw: r.smoke_raw,
       air_quality_raw: r.air_quality_raw,
+      turbidity_raw: r.turbidity_raw,
       flood_alert: r.flood_alert,
       fire_alert: r.fire_alert,
       pollution_alert: r.pollution_alert
