@@ -398,7 +398,7 @@ function normaliseReading(body = {}) {
   // ==========================================================
 
   // FLOOD
-  const flood_alert =
+  let flood_alert =
     (
       water_level_cm !== null &&
       water_level_cm >= thresholds.waterLevelCm
@@ -410,7 +410,7 @@ function normaliseReading(body = {}) {
     flood.alert === true;
 
   // LANDSLIDE
-  const landslide_alert =
+  let landslide_alert =
     landslide_risk === true ||
     (
       tilt_deg !== null &&
@@ -427,21 +427,21 @@ function normaliseReading(body = {}) {
     landslide.alert === true;
 
   // AIR POLLUTION
-  const air_pollution_alert =
+  let air_pollution_alert =
     (
       air_quality_raw !== null &&
       air_quality_raw >= thresholds.airQuality
     );
 
   // WATER POLLUTION
-  const water_pollution_alert =
+  let water_pollution_alert =
     (
       turbidity_raw !== null &&
       turbidity_raw >= thresholds.turbidity
     );
 
   // FOREST FIRE
-  const forest_fire_alert =
+  let forest_fire_alert =
     flame_detected === true ||
     (
       fire_raw !== null &&
@@ -452,6 +452,40 @@ function normaliseReading(body = {}) {
       smoke_raw >= thresholds.smoke
     ) ||
     fire.alert === true;
+
+  // ----------------------------------------------------------
+  // PREFER THE NODE'S OWN HAZARD STATUS WHEN IT SENDS ONE
+  // ----------------------------------------------------------
+  // The ESP32 firmware calibrates sensor polarity itself (e.g. a
+  // rain/soil sensor that reads LOW when wet). Recomputing alerts
+  // here from raw values with generic thresholds can disagree with
+  // that calibration and produce false alerts. If the node sends a
+  // "hazards" object with its own *Status strings, trust it and use
+  // the raw-threshold logic above only as a fallback for nodes that
+  // don't send one.
+  const firmwareHazards = body.hazards || {};
+
+  function firmwareSaysAlert(status) {
+    if (status === undefined || status === null) return null;
+    const s = String(status).toUpperCase();
+    if (s === 'SAFE' || s === 'NORMAL') return false;
+    return true; // WARNING, DANGER, HIGH RISK, POLLUTED, etc.
+  }
+
+  const floodFromFirmware = firmwareSaysAlert(firmwareHazards.floodStatus);
+  if (floodFromFirmware !== null) flood_alert = floodFromFirmware;
+
+  const landslideFromFirmware = firmwareSaysAlert(firmwareHazards.landslideStatus);
+  if (landslideFromFirmware !== null) landslide_alert = landslideFromFirmware;
+
+  const airFromFirmware = firmwareSaysAlert(firmwareHazards.airStatus);
+  if (airFromFirmware !== null) air_pollution_alert = airFromFirmware;
+
+  const waterFromFirmware = firmwareSaysAlert(firmwareHazards.waterStatus);
+  if (waterFromFirmware !== null) water_pollution_alert = waterFromFirmware;
+
+  const fireFromFirmware = firmwareSaysAlert(firmwareHazards.fireStatus);
+  if (fireFromFirmware !== null) forest_fire_alert = fireFromFirmware;
 
   // OLD FLAGS
   const fire_alert = forest_fire_alert;
@@ -483,18 +517,21 @@ function normaliseReading(body = {}) {
     soil_moisture_raw,
     water_temp_c,
     flood_alert,
+    flood_status: firmwareHazards.floodStatus ?? null,
 
     // LANDSLIDE
     tilt_deg,
     vibration_raw,
     landslide_risk,
     landslide_alert,
+    landslide_status: firmwareHazards.landslideStatus ?? null,
 
     // FOREST FIRE
     fire_raw,
     flame_detected,
     smoke_raw,
     forest_fire_alert,
+    fire_status: firmwareHazards.fireStatus ?? null,
 
     // ENVIRONMENT
     temperature_c,
@@ -503,10 +540,12 @@ function normaliseReading(body = {}) {
     // AIR POLLUTION
     air_quality_raw,
     air_pollution_alert,
+    air_status: firmwareHazards.airStatus ?? null,
 
     // WATER POLLUTION
     turbidity_raw,
     water_pollution_alert,
+    water_status: firmwareHazards.waterStatus ?? null,
 
     // LEGACY
     fire_alert,
@@ -588,6 +627,26 @@ app.post(
 );
 
 // ============================================================
+// LATEST-BY-NODE HELPER
+// ============================================================
+// IMPORTANT: this does NOT compare reading.timestamp. The ESP32
+// sends millis() (time since its own last boot) as "timestamp",
+// which resets to a small number every time the board re-uploads
+// or power-cycles. Picking "latest" by comparing that value means
+// a fresh reading after a reboot (small millis) can lose to a
+// stale reading from before the reboot (large millis) — which is
+// exactly why the dashboard used to freeze on old data right after
+// a re-upload. db.readings is appended in real arrival order, so
+// the simple fix is: just take the last occurrence per node.
+function latestReadingsByNode(readings) {
+  const map = {};
+  for (const reading of readings) {
+    map[reading.node_id] = reading;
+  }
+  return map;
+}
+
+// ============================================================
 // LATEST READING PER NODE
 // ============================================================
 
@@ -595,22 +654,8 @@ app.get(
   '/api/nodes/latest',
   (req, res) => {
 
-    const latestByNode = {};
-
-    for (const reading of db.readings) {
-
-      if (
-        !latestByNode[reading.node_id] ||
-        new Date(reading.timestamp) >
-        new Date(
-          latestByNode[reading.node_id].timestamp
-        )
-      ) {
-
-        latestByNode[reading.node_id] =
-          reading;
-      }
-    }
+    const latestByNode =
+      latestReadingsByNode(db.readings);
 
     res.json(
       Object.values(latestByNode)
@@ -644,6 +689,13 @@ app.get(
       60 *
       1000;
 
+    // NOTE: we filter/sort by received_at (a real timestamp the
+    // server stamps on arrival), not the ESP32's client-supplied
+    // "timestamp" field. The ESP32 sends millis() — time since its
+    // own last boot — which is a tiny number that resets on every
+    // reboot/re-upload. Using it against a real-world cutoff meant
+    // almost every reading failed the ">= cutoff" check, so the
+    // trend chart came back empty.
     const rows =
       db.readings
 
@@ -652,7 +704,7 @@ app.get(
           return (
             reading.node_id === nodeId &&
             new Date(
-              reading.timestamp
+              reading.received_at
             ).getTime() >= cutoff
           );
 
@@ -661,8 +713,8 @@ app.get(
         .sort((a, b) => {
 
           return (
-            new Date(a.timestamp) -
-            new Date(b.timestamp)
+            new Date(a.received_at) -
+            new Date(b.received_at)
           );
 
         })
@@ -670,7 +722,7 @@ app.get(
         .map(reading => ({
 
           timestamp:
-            reading.timestamp,
+            reading.received_at,
 
           // FLOOD
           water_level_cm:
@@ -768,22 +820,8 @@ app.get(
   '/api/alerts/active',
   (req, res) => {
 
-    const latestByNode = {};
-
-    for (const reading of db.readings) {
-
-      if (
-        !latestByNode[reading.node_id] ||
-        new Date(reading.timestamp) >
-        new Date(
-          latestByNode[reading.node_id].timestamp
-        )
-      ) {
-
-        latestByNode[reading.node_id] =
-          reading;
-      }
-    }
+    const latestByNode =
+      latestReadingsByNode(db.readings);
 
     const alerts =
       Object.values(latestByNode)
@@ -813,22 +851,8 @@ app.get(
   '/api/alerts/categorized',
   (req, res) => {
 
-    const latestByNode = {};
-
-    for (const reading of db.readings) {
-
-      if (
-        !latestByNode[reading.node_id] ||
-        new Date(reading.timestamp) >
-        new Date(
-          latestByNode[reading.node_id].timestamp
-        )
-      ) {
-
-        latestByNode[reading.node_id] =
-          reading;
-      }
-    }
+    const latestByNode =
+      latestReadingsByNode(db.readings);
 
     const readings =
       Object.values(latestByNode);
@@ -872,22 +896,8 @@ app.get(
   '/api/alerts/summary',
   (req, res) => {
 
-    const latestByNode = {};
-
-    for (const reading of db.readings) {
-
-      if (
-        !latestByNode[reading.node_id] ||
-        new Date(reading.timestamp) >
-        new Date(
-          latestByNode[reading.node_id].timestamp
-        )
-      ) {
-
-        latestByNode[reading.node_id] =
-          reading;
-      }
-    }
+    const latestByNode =
+      latestReadingsByNode(db.readings);
 
     const readings =
       Object.values(latestByNode);
